@@ -6,6 +6,18 @@ synthetic observation set. Chunk inference = `predict_action_chunk` (50 actions)
 An earlier partial run at unlocked clocks was discarded: DVFS shifts the CPU/GPU
 balance, so cross-day ratios are not clock-invariant.
 
+> **Corrections, 2026-12-03.** This page is the July record. A two-round
+> re-measurement (current numbers in the [README](../README.md)) found these
+> statements wrong:
+> - "Bit-identical after the bf16 cast" for the fp32 timestep: 53 of 7,200 values
+>   differ by one bf16 step. The accuracy check still passes.
+> - "Ahead of TensorRT": the 36.45 ms run had CUDA Graphs off. With them on,
+>   TensorRT runs in 33.1 ms and still fails the accuracy check (worst joint 0.224
+>   on 16 inputs; the 0.40 below came from one input).
+> - "11 breaks": 11 was the number of graphs. There were 7 breaks (8 after the
+>   prefix compaction), all from the one line named below.
+> - p99 values in the p50 / p99 columns are the slowest of 50 calls.
+
 ## The table
 
 | variant | what it is | p50 / p99 (ms) | chunk Hz | LoadGen SS p90 | Offline /s | parity cosine | 99% gate |

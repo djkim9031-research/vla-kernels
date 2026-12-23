@@ -53,15 +53,18 @@ Selected rows; full sweep in `results/softmax.csv` (5 shapes × fp32/fp16/bf16
 | 64×16384 fp16 | 0.0388 | 0.0246 | **0.0132** | 0.0230 | 0.0148 |
 | 64×16384 bf16 | 0.0274 | 0.0285 | **0.0138** | 0.0226 | 0.0150 |
 
-The winner is shape-dependent, and v4 now owns everything from 2048 columns
-up:
+**Re-measured 2026-12-03 (two rounds, torch 2.11.0).** v4's times held, but
+`torch.softmax` got faster at bf16 512×2048 (about 43.8 → 30.9 µs), so v4's largest
+bf16 speed-up is now 2.9×, not 3.5×. The table above is the July run.
 
-- **Wide rows (cols ≥ ~2048, any row count):** v4 leads — up to 3.5× over
-  torch (bf16 512×2048), ~2.9× at fp16 64×16384, and ahead of CUB at the
-  shape where CUB previously beat our v2/v3. bf16 mirrors fp16 throughout.
-- **Many rows, narrow cols:** v1 keeps the crown (matches cuDNN at
-  2048×512); at 512 columns a block per row leaves parallelism on the table
-  that v1's warp-per-row gets for free.
+The winner is shape-dependent. v4 leads from 4,096 columns up:
+
+- **Wide rows (4,096 columns or more):** v4 leads — up to about 3× over torch,
+  and ahead of cuDNN and CUB. At 512×2048 v1 and v4 are level (12.4 and
+  12.5 µs, bf16).
+- **Many rows, narrow cols:** v1 and cuDNN are level at 2048×512; at 512
+  columns a block per row leaves parallelism on the table that v1's
+  warp-per-row gets for free.
 - **Tiny rows (1024×128):** cuDNN edges everyone; launch overhead dominates.
 
 A lesson worth keeping from v4's first iteration: the register-resident path

@@ -453,10 +453,10 @@ def _sinusoid_fp32():
     lerobot's create_sinusoidal_pos_embedding asks get_safe_dtype for
     float64, which only downgrades on mps/xpu/cpu — on CUDA the embedding
     runs fp64 linspace/pow/sin/cos every flow step, then line 750 casts the
-    result to bf16. Thor executes fp64 at 1/32 rate: ~340 us per step,
-    ~3.4 ms per inference, for precision the very next line discards.
-    fp32 transcendentals are bit-identical after the bf16 cast (23 mantissa
-    bits vs bf16's 8)."""
+    result to bf16. The fp64 kernels cost ~340 us per step, ~3.4 ms per
+    inference. fp32 is close but not bit-identical after the bf16 cast: 53 of
+    7,200 values differ by one bf16 step. The action chunks are unchanged
+    within the accuracy check."""
     from lerobot.policies.smolvla import modeling_smolvla as _m
     orig = _m.get_safe_dtype
     _m.get_safe_dtype = lambda dtype, device: (

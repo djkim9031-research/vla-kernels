@@ -2,12 +2,12 @@
 
 Hand-written, Blackwell-tuned **CUDA/Triton kernels** for the hottest ops of a
 **vision-language-action (VLA)** policy, with a reproducible profiling toolkit
-that proves every speedup — and shows the policy stays accurate. Built and run on
-**NVIDIA Jetson Thor**.
+that measures every speedup and checks that the actions still match the original
+model's. Built and run on **NVIDIA Jetson Thor**.
 
 > Take a public VLA (**SmolVLA**), hand-write fused kernels for its hot ops, and
-> prove — with roofline data and sim rollouts — that it runs materially faster on
-> Thor at the same task accuracy.
+> measure how much faster the whole model runs on Thor, with an accuracy check on
+> every step.
 
 ## Why
 
@@ -25,48 +25,66 @@ rather than microbenchmarks alone.
 | Bench toolkit (correctness/latency/bandwidth, ncu parser, trtexec) | ✅ |
 | SmolVLA harness (load / patch / parity / e2e / LoadGen) | ✅ measured on Thor |
 | Variant comparison: eager · kernel-patch · torch.compile · +CUDA Graphs | ✅ → [results/e2e_comparison.md](results/e2e_comparison.md) |
-| Kernel #2 — fused attention v3/v4/v4s (GQA-native, analytic mask; v4 = CUTLASS/CuTe register pipeline, v4s = swizzled dense smem, ships as default) | ✅ **beats PyTorch's mem-efficient kernel in-graph** (v4: 16.5/18.6 us vs fmha ~19.9, zero prep kernels) and **beats the best compiled variant end-to-end**: 49.5–49.7 vs 53.1–53.5 ms p50, paired same-session A/B, gate PASS → [docs/attention.md](docs/attention.md) |
+| Kernel #2 — fused attention v3/v4/v4s (GQA-native, analytic mask; v4 = CUTLASS/CuTe register pipeline, v4s = swizzled dense smem, ships as default) | ✅ about 1.2× faster per call than PyTorch's memory-efficient kernel in the compiled model; 0.5-2.1 ms end to end, accuracy check PASS → [docs/attention.md](docs/attention.md) |
 | WMMA GEMM · Triton ports · INT8/TRT · C++ deployment | ⏳ roadmap |
 
-**Headlines so far (locked clocks):**
+## Results
 
-- *Kernels:* v4 (fused online tree + raking combine + register-resident rows,
-  fp32/fp16/**bf16**) leads every wide-row shape — **up to 3.5× over
-  `torch.softmax` (bf16) and ahead of cuDNN and CUB**; v1 warp-per-row keeps
-  the many-row/narrow crown. Registered as a dispatcher op
-  (`vlak::softmax`), it traces as one node under
-  `torch.compile(fullgraph=True)`. Nsight counters back every claim.
+Measured 2026-12-03 on Jetson Thor: MAXN, GPU clock locked at 1575 MHz, torch
+2.11.0+cu130, lerobot 0.6.0. Each step ran 300 timed calls in two rounds, the
+second in reverse order. **About 5.3× faster end to end (5.2-5.5× across the two
+rounds), and every step passes the accuracy check.**
+
+| step | change | p50 ms, round 1 / 2 | cosine | worst joint |
+|---|---|---|---|---|
+| 0 | plain PyTorch | 192.9 / 198.3 | reference | reference |
+| 1 | `torch.compile` + CUDA Graphs | 69.3 / 68.0 | 0.99997 | 0.048 |
+| 2 | flash-first SDPA + eager attention routed to SDPA | 51.9 / 51.7 | 0.99995 | 0.068 |
+| 3 | fused attention kernel v4 at the 160 expert sites | 51.3 / 49.6 | 0.99995 | 0.064 |
+| 4 | modules left in fp32 cast to bf16 | 44.8 / 43.2 | 0.99995 | 0.059 |
+| 5 | language padding removed (prefix 241 → 197) | 42.7 / 42.6 | 0.99994 | 0.082 |
+| 6 | one graph (8 graph breaks → 0) | 40.1 / 39.2 | 0.99996 | 0.059 |
+| 7 | timestep embedding in fp32, v4s kernel (`compiled-vk7s`, default) | **37.3 / 36.0** | 0.99997 | 0.064 |
+
+LoadGen SingleStream on `compiled-vk7s`: VALID, p90 36.13 ms.
+
+**The accuracy check** compares action chunks with plain PyTorch's on 16 seeded
+synthetic inputs. The bars are mean cosine ≥ 0.99 and worst joint ≤ 0.12 (largest
+difference ÷ that joint's standard deviation, `--joint-tol 0.12`). It measures
+numerical agreement. Task success has not been measured: no simulation or robot
+rollouts have been run.
+
+- **Where the time went:** compile and CUDA Graphs saved 80% of the total (round
+  2), attention routing 10%, fixes found by profiling 9%, and the hand-written
+  attention kernel about 1%.
+- **Attention kernel:** in the compiled model, v4 takes 14.5 µs per
+  cross-attention call and about 17.5 µs per self-attention call. PyTorch's
+  memory-efficient kernel takes 17.8 and 21.5 µs on the same shapes. The model's
+  GPU time drops by about 3 ms, mostly because 90 preparation launches go away.
+  → [docs/attention.md](docs/attention.md)
+- **Softmax kernel:** v4 is up to about 3× faster than `torch.softmax` (2.9× in
+  bf16), and ahead of cuDNN and CUB on rows of 4,096 or more. On narrow rows the
+  libraries are as fast or faster; cuDNN wins at 128 columns.
   → [docs/softmax.md](docs/softmax.md)
-- *End-to-end (SmolVLA, 450M, bf16):* eager 198 ms/chunk → 73.8 ms
-  (torch.compile + CUDA Graphs) → 54.3 ms (backend fix + sdpa routing) →
-  ~49.6 ms (the v4 CUTLASS/CuTe register-pipeline attention kernel at
-  the 160 expert sites) → **~45 ms (4.4×, ~22 Hz) after fixing the
-  checkpoint's stray-fp32 modules** (cross-attention projections +
-  action-time MLPs loaded fp32, running ~8 ms of sgemm on CUDA cores;
-  cast to bf16 with fp32-accumulating tensor-core GEMMs) → ~43 ms
-  (padded-language columns compacted away, prefix 241→197) → **~39 ms
-  (5.1×, ~25 Hz) as ONE Dynamo graph, zero breaks, fullgraph
-  enforced** — all 11 breaks traced to a single boolean-mask scatter in
-  the vision embeddings, identity under the fixed-camera all-ones mask.
-  p99 39.5 ms → **~36.0 ms (5.5×, ~28 Hz) after computing the
-  flow loop's timestep embedding in fp32** — lerobot runs it in float64
-  on CUDA (its dtype guard only downgrades for mps/xpu/cpu) and casts to
-  bf16 one line later; Thor executes fp64 at 1/32 rate, so ten denoising
-  steps paid ~3.4 ms for discarded precision. Found with Nsight Compute
-  + kernel-time attribution; fp32 is bit-identical after the cast (gate
-  at the bf16 noise floor). Retention ≥0.99995 gate PASS at every rung;
-  LoadGen SingleStream p90 37.7 ms VALID. The single-graph property
-  unblocks torch.export/AOTI/TRT deployment — and the torch pipeline now
-  measures AHEAD of a TensorRT 10.13 bf16 engine of the stock model
-  (36.0 vs 36.45 ms median) at ~7× tighter per-joint fidelity. The
-  shipping stack (`compiled-vk7s`) now serves attention from the
-  swizzled-smem v4s kernel — bit-identical to v4 and parity-verified at
-  kernel and model level (padding vs swizzle: two equivalent bank cures,
-  docs/attention.md). The per-op softmax swap alone
-  was −3%: fusion granularity, not op substitution, is what survives
-  end-to-end.
-  → [results/e2e_comparison.md](results/e2e_comparison.md),
-  [results/attention_budget.md](results/attention_budget.md)
+- **A faster kernel is not a faster model:** swapping only the softmax into plain
+  PyTorch gave no gain (−0.6% and +5.5% in two rounds). Fusing the whole
+  attention chain is what paid.
+- **Graph breaks:** all came from one boolean-mask assignment in the vision
+  embeddings, which does nothing when the cameras are fixed.
+- **fp64 timestep:** lerobot computes the embedding in float64 on CUDA. In fp32,
+  53 of 7,200 embedding values differ by one bf16 step, and the action chunks
+  are unchanged within the accuracy check.
+- **TensorRT 10.13:** a bf16 engine of the stock model with CUDA Graphs runs in
+  33.1 ms, about 8% faster than ours in the same session (35.8-36.2 ms), but it
+  fails the accuracy check with a worst joint of 0.224. `compiled-vk7s` is the
+  fastest version measured here that passes.
+
+**Corrected in December 2026.** An earlier README gave numbers from single July
+runs. The re-measurement changed these: softmax "up to 3.5×" (now 2.9× in bf16),
+an accuracy bar of 0.99995 (the bar in the code is 0.99), "11 breaks" (that was
+the number of graphs), "ahead of TensorRT" (that run had CUDA Graphs off), and
+fp32 timesteps "bit-identical" after the bf16 cast (they are not). The July
+record stays in [results/e2e_comparison.md](results/e2e_comparison.md).
 
 ## Layout
 
@@ -110,3 +128,8 @@ Triton 3.7 · TensorRT (`trtexec`) · Nsight Systems/Compute. SmolVLA via
 softmax; biggest e2e win) → 3. Tiled → tensor-core (WMMA) GEMM vs cuBLAS →
 4. Triton ports + comparison table → 5. TensorRT + INT8 path (stresses
 accuracy parity) → 6. Cumulative end-to-end SmolVLA headline on Thor.
+
+## License
+
+[Apache License 2.0](LICENSE). The `third_party/cutlass` submodule is NVIDIA's
+CUTLASS, under its own BSD-3-Clause license.
