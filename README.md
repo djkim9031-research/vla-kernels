@@ -32,8 +32,8 @@ rather than microbenchmarks alone.
 
 Measured 2026-12-03 on Jetson Thor: MAXN, GPU clock locked at 1575 MHz, torch
 2.11.0+cu130, lerobot 0.6.0. Each step ran 300 timed calls in two rounds, the
-second in reverse order. **About 5.3× faster end to end (5.2-5.5× across the two
-rounds), and every step passes the accuracy check.**
+second in reverse order. **5.5× faster end to end (198.3 → 36.0 ms in round 2; 5.2×
+in round 1), and every step passes the accuracy check.**
 
 | step | change | p50 ms, round 1 / 2 | cosine | worst joint |
 |---|---|---|---|---|
